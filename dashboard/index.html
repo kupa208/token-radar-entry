@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Launch Radar — pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Launch Radar</h1>
+  <p id="sub" class="sub">Pre-token protocols ranked by the value a token would carry if it launched on today's record.</p>
+  <p id="model-line" class="model"></p>
+</header>
+<section id="controls" aria-label="Filters">
+  <input id="q" type="search" placeholder="Search name or slug…" aria-label="Search">
+  <select id="f-cat" aria-label="Category"><option value="">All categories</option></select>
+  <select id="f-chain" aria-label="Chain"><option value="">All chains</option></select>
+  <label class="chk"><input id="f-wl" type="checkbox"> Watchlist only</label>
+  <span id="count" class="count"></span>
+</section>
+<section id="detail" hidden></section>
+<main>
+  <table id="board">
+    <thead><tr>
+      <th data-k="rank">#</th><th data-k="name">Protocol</th><th data-k="category">Category</th>
+      <th data-k="tvl_usd" class="num">TVL</th><th data-k="implied_value_usd" class="num">Implied value</th>
+      <th data-k="change_7d" class="num">7d TVL</th><th data-k="launch_odds" class="num">Launch odds</th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</main>
+<footer>
+  <p>Implied value is a comparables estimate, not a price prediction: a log-log fit of market cap on TVL
+  across protocols that already record a token, adjusted per category and for the last seven days of TVL.
+  Held-out median error is about 86%, so read the board as a ranking. Launch odds are the share of similar
+  protocols (same category, similar age) that already record a token. A protocol here records no token in
+  the snapshot; that is the record, not a guarantee. Farm plans are research notes, not financial advice.</p>
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
