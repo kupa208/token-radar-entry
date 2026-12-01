@@ -75,19 +75,31 @@ function ols(X: number[][], y: number[]): number[] {
 }
 
 // ---------------------------------------------------------------------------
-// The value model (specification chosen by held-out validation on this
-// snapshot: 5-fold CV log-RMSE 2.075, best of the candidates tried):
+// The value model (v2 specification, chosen by held-out validation on this
+// snapshot — see analysis/V2-REPORT.md in the project notes: against v1 it
+// improves repeated 5-fold CV log-RMSE 2.118 -> 2.107, held-out Spearman
+// 0.453 -> 0.489, and all three listed_at time splits):
 //
-//   log(mcap) = a + b * log(TVL) + catOffset[category] + c * chg
+//   log(mcap) = a + b * log(TVL) + catOffset[category] + ageOffset[bucket]
+//               + c1 * chg + c2 * chg * (log(TVL) - meanLogTVL)
 //   chg       = clip(change_7d, -50, +150) / 100     (change_7d is per cent)
 //
-// Fit in three passes on the protocols with mcap_usd > 0 (dead tokens that
+// Fit in four passes on the protocols with mcap_usd > 0 (dead tokens that
 // record 0 or the -1 sentinel carry no signal and log() is undefined):
 //   1. OLS of log(mcap) on log(TVL) alone;
 //   2. each category's mean residual, shrunk toward zero by n / (n + 10);
-//   3. OLS of the remaining residual on an intercept and chg (a missing
-//      change_7d takes the training median). The clip keeps one wild week
-//      (the snapshot minimum is -72.7%) from extrapolating into first place.
+//   3. each age bucket's mean remaining residual, shrunk the same way
+//      (buckets are the launch-odds cohorts: <0.5y, 0.5-1y, 1-2y, 2-3y, 3y+;
+//      a protocol with no listed_at takes no age adjustment). Age carried
+//      no signal as a smooth log term in v1's search, but as shrunk cohort
+//      intercepts it is worth real held-out accuracy — the same cohort
+//      structure the odds model already uses;
+//   4. OLS of the remaining residual on an intercept, chg, and chg
+//      interacted with centred log(TVL): the fitted week-momentum effect
+//      is strong for small protocols and mostly washes out for the largest
+//      (a missing change_7d takes the training median). The clip keeps one
+//      wild week (the snapshot minimum is -72.7%) from extrapolating into
+//      first place.
 const SHRINK_K = 10;
 const CHG_CLIP: [number, number] = [-50, 150];
 
@@ -95,8 +107,12 @@ interface ValueModel {
   intercept: number;
   slope: number;
   chgCoef: number;
+  chgXltCoef: number;
+  meanLogTvl: number;
   catOffset: Map<string, number>;
   catCount: Map<string, number>;
+  ageOffset: Map<number, number>;
+  ageCount: Map<number, number>;
   medChg: number;
   fitN: number;
 }
@@ -104,32 +120,54 @@ function chgFeature(p: Proto, medChg: number): number {
   const raw = p.change_7d ?? medChg;
   return Math.min(CHG_CLIP[1], Math.max(CHG_CLIP[0], raw)) / 100;
 }
-function fitValueModel(train: Proto[]): ValueModel {
+function fitValueModel(train: Proto[], ageOf: (p: Proto) => number | null): ValueModel {
   const base = ols(train.map((p) => [1, Math.log(p.tvl_usd)]), train.map((p) => Math.log(p.mcap_usd)));
   const a0 = base[0]!, b = base[1]!;
+  const meanLogTvl = train.reduce((s, p) => s + Math.log(p.tvl_usd), 0) / train.length;
   const resid = train.map((p) => Math.log(p.mcap_usd) - (a0 + b * Math.log(p.tvl_usd)));
-  const byCat = new Map<string, number[]>();
-  train.forEach((p, i) => {
-    const key = p.category ?? '';
-    if (!byCat.has(key)) byCat.set(key, []);
-    byCat.get(key)!.push(resid[i]!);
-  });
-  const catOffset = new Map<string, number>();
-  const catCount = new Map<string, number>();
-  for (const [c, rs] of byCat) {
-    const meanR = rs.reduce((s, x) => s + x, 0) / rs.length;
-    catOffset.set(c, (rs.length / (rs.length + SHRINK_K)) * meanR);
-    catCount.set(c, rs.length);
-  }
+  const shrunkOffsets = <K,>(keys: (p: Proto) => K | null, from: number[]): [Map<K, number>, Map<K, number>] => {
+    const by = new Map<K, number[]>();
+    train.forEach((p, i) => {
+      const key = keys(p);
+      if (key == null) return;
+      if (!by.has(key)) by.set(key, []);
+      by.get(key)!.push(from[i]!);
+    });
+    const off = new Map<K, number>();
+    const cnt = new Map<K, number>();
+    for (const [k, rs] of by) {
+      const meanR = rs.reduce((s, x) => s + x, 0) / rs.length;
+      off.set(k, (rs.length / (rs.length + SHRINK_K)) * meanR);
+      cnt.set(k, rs.length);
+    }
+    return [off, cnt];
+  };
+  const [catOffset, catCount] = shrunkOffsets((p) => p.category ?? '', resid);
+  const afterCat = train.map((p, i) => resid[i]! - (catOffset.get(p.category ?? '') ?? 0));
+  const [ageOffset, ageCount] = shrunkOffsets((p) => {
+    const bk = ageBucket(ageOf(p));
+    return bk < 0 ? null : bk;
+  }, afterCat);
   const medChg = median(train.map((p) => p.change_7d).filter((x): x is number => x != null));
-  const rest = train.map((p, i) => resid[i]! - (catOffset.get(p.category ?? '') ?? 0));
-  const coef = ols(train.map((p) => [1, chgFeature(p, medChg)]), rest);
-  return { intercept: a0 + coef[0]!, slope: b, chgCoef: coef[1]!, catOffset, catCount, medChg, fitN: train.length };
+  const rest = train.map((p, i) => {
+    const bk = ageBucket(ageOf(p));
+    return afterCat[i]! - (bk < 0 ? 0 : (ageOffset.get(bk) ?? 0));
+  });
+  const xlt = (p: Proto): number => chgFeature(p, medChg) * (Math.log(p.tvl_usd) - meanLogTvl);
+  const coef = ols(train.map((p) => [1, chgFeature(p, medChg), xlt(p)]), rest);
+  return {
+    intercept: a0 + coef[0]!, slope: b, chgCoef: coef[1]!, chgXltCoef: coef[2]!, meanLogTvl,
+    catOffset, catCount, ageOffset, ageCount, medChg, fitN: train.length,
+  };
 }
-function impliedValue(m: ValueModel, p: Proto): number {
+function impliedValue(m: ValueModel, p: Proto, age: number | null): number {
+  const chg = chgFeature(p, m.medChg);
+  const bk = ageBucket(age);
   const logV = m.intercept + m.slope * Math.log(p.tvl_usd)
     + (m.catOffset.get(p.category ?? '') ?? 0)
-    + m.chgCoef * chgFeature(p, m.medChg);
+    + (bk < 0 ? 0 : (m.ageOffset.get(bk) ?? 0))
+    + m.chgCoef * chg
+    + m.chgXltCoef * chg * (Math.log(p.tvl_usd) - m.meanLogTvl);
   return Math.max(1, Math.round(Math.exp(logV)));
 }
 
@@ -326,30 +364,36 @@ const asOfMs = new Date(`${snap.as_of}T00:00:00Z`).getTime();
 const ageYears = (p: Proto): number | null =>
   p.listed_at ? (asOfMs - new Date(`${p.listed_at}T00:00:00Z`).getTime()) / (365.25 * 86_400_000) : null;
 
+const AGE_BUCKET_LABELS = ['under six months old', 'six months to a year old', 'one to two years old', 'two to three years old', 'over three years old'];
 /** The model's arithmetic for one row, in words a reader can audit against the snapshot's own figures. */
-function explain(m: ValueModel, p: Proto, implied: number, odds: number): string {
+function explain(m: ValueModel, p: Proto, implied: number, odds: number, age: number | null): string {
   const base = Math.round(Math.exp(m.intercept + m.slope * Math.log(p.tvl_usd)));
   const off = m.catOffset.get(p.category ?? '') ?? 0;
   const peers = m.catCount.get(p.category ?? '') ?? 0;
   const catPart = peers === 0
     ? `no launched ${p.category ?? 'category'} peer sits in the fit, so it takes no category adjustment`
     : `the ${p.category} adjustment (${off >= 0 ? '+' : ''}${off.toFixed(2)} log points, shrunk from ${peers} launched peers) moves it to ${usd(Math.round(base * Math.exp(off)))}`;
-  const mult = Math.exp(m.chgCoef * chgFeature(p, m.medChg));
+  const bk = ageBucket(age);
+  const agePart = bk < 0
+    ? `its listing date is unreported, so it takes no age-cohort adjustment`
+    : `launched peers ${AGE_BUCKET_LABELS[bk]} adjust it by ${((m.ageOffset.get(bk) ?? 0) >= 0 ? '+' : '')}${(m.ageOffset.get(bk) ?? 0).toFixed(2)} log points (shrunk from ${m.ageCount.get(bk) ?? 0} peers)`;
+  const chg = chgFeature(p, m.medChg);
+  const mult = Math.exp(m.chgCoef * chg + m.chgXltCoef * chg * (Math.log(p.tvl_usd) - m.meanLogTvl));
   const chgPart = p.change_7d == null
     ? `its seven-day TVL change is unreported, so the fit's median week applies and scales the value by x${mult.toFixed(2)}`
-    : `its seven-day TVL move of ${p.change_7d.toFixed(1)}% scales the value by x${mult.toFixed(2)} (in the fitted data a hot TVL spike is discounted and a shrinking week raises the multiple)`;
-  return `Implied ${usd(implied)} for ${p.name}: the comparables fit values its ${usd(p.tvl_usd)} of TVL at ${usd(base)} before adjustments; ${catPart}; ${chgPart}. `
+    : `its seven-day TVL move of ${p.change_7d.toFixed(1)}% scales the value by x${mult.toFixed(2)} (in the fitted data a hot TVL spike is discounted and a shrinking week raises the multiple; the effect is weighted by size and mostly washes out for the largest protocols)`;
+  return `Implied ${usd(implied)} for ${p.name}: the comparables fit values its ${usd(p.tvl_usd)} of TVL at ${usd(base)} before adjustments; ${catPart}; ${agePart}; ${chgPart}. `
     + `The fit runs on ${m.fitN} launched protocols and its held-out median error is about 86%, so read the figure as a ranking signal, not a price. `
     + `Launch odds ${Math.round(odds * 100)}%: the smoothed share of ${p.category ?? 'comparable'} protocols of a similar age that already record a token.`;
 }
 
 const train = snap.protocols.filter((p) => p.mcap_usd != null && p.mcap_usd > 0);
-const model = fitValueModel(train);
+const model = fitValueModel(train, ageYears);
 const oddsModel = fitOdds(snap.protocols.filter((p) => !excludedProduct(p)), ageYears);
 const watch = new Set(snap.watchlist);
 const rows: Row[] = snap.protocols.filter(isCandidate).map((p) => {
   const age = ageYears(p);
-  const implied = impliedValue(model, p);
+  const implied = impliedValue(model, p, age);
   const odds = launchOdds(oddsModel, p, age);
   return {
     slug: p.slug,
@@ -366,7 +410,7 @@ const rows: Row[] = snap.protocols.filter(isCandidate).map((p) => {
     watchlist: watch.has(p.slug),
     launch_odds: odds,
     expected_value_usd: Math.round(implied * odds),
-    model_explanation: explain(model, p, implied, odds),
+    model_explanation: explain(model, p, implied, odds, age),
   };
 });
 rows.sort((x, y) => y.implied_value_usd - x.implied_value_usd || (x.slug < y.slug ? -1 : 1));
@@ -402,7 +446,7 @@ const radar = {
   floor_usd: snap.floor_usd,
   board_size: rows.length,
   watchlist_size: snap.watchlist.length,
-  model: { intercept: model.intercept, slope: model.slope, chg_coef: model.chgCoef, fit_n: model.fitN },
+  model: { intercept: model.intercept, slope: model.slope, chg_coef: model.chgCoef, chg_xlt_coef: model.chgXltCoef, fit_n: model.fitN },
   rows,
 };
 writeFileSync(join(out, 'data.js'), `window.RADAR=${JSON.stringify(radar)};\n`);

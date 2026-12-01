@@ -135,7 +135,7 @@
   $('sub').textContent = 'Pre-token protocols ranked by the value a token would carry if it launched on today\'s record'
     + ' — snapshot of ' + D.as_of + ', ' + D.board_size + ' protocols ranked, all ' + D.watchlist_size + ' watchlist names covered.';
   $('model-line').textContent = 'Model: log(market cap) = ' + m.intercept.toFixed(2) + ' + ' + m.slope.toFixed(2)
-    + ' × log(TVL) + category adjustment − ' + Math.abs(m.chg_coef).toFixed(2) + ' × (7-day TVL change), refitted on the '
+    + ' × log(TVL) + category and age-cohort adjustments − ' + Math.abs(m.chg_coef).toFixed(2) + ' × (7-day TVL change, weighted by size), refitted on the '
     + m.fit_n + ' snapshot protocols that already record a token. Click a column to sort, a row for the detail and farm plan.';
   render();
 })();
